@@ -272,7 +272,6 @@ def _color_transfer_lab(source, target):
         src_m, src_s = src[:,:,ch].mean(), src[:,:,ch].std() + 1e-6
         tgt_m, tgt_s = tgt[:,:,ch].mean(), tgt[:,:,ch].std() + 1e-6
         src[:,:,ch] = (src[:,:,ch] - src_m) / src_s * tgt_s + tgt_m
-    import numpy as np
     return cv2.cvtColor(np.clip(src, 0, 255).astype("uint8"), cv2.COLOR_LAB2BGR)
 
 
@@ -378,7 +377,7 @@ GPU_COST_PER_MIN = {"T4": 0.00325}
 
 def _run_faceswap(job_id: str, folder_id: str, chat_id: str,
                   image_ext: str, quality: str, face_index: int = 0):
-    import subprocess, time, re, threading
+    import subprocess, time, re, threading, shutil, traceback
     from pathlib import Path
 
     BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -403,187 +402,219 @@ def _run_faceswap(job_id: str, folder_id: str, chat_id: str,
         _download(drive, "target.mp4", folder_id, target)
     except FileNotFoundError as e:
         tg(f"❌ *Erreur job `{job_id}`*\n\n`{e}`")
+        shutil.rmtree(tmpdir, ignore_errors=True)
         return
 
-    vid_mb = os.path.getsize(target) / (1024 * 1024)
-    img_mb = os.path.getsize(source) / (1024 * 1024)
-    qp     = QUALITY_PARAMS.get(quality, QUALITY_PARAMS["rp_v1"])
-    procs  = qp.get("processors", ["face_swapper"])
-    qlabel = qp.get("label", quality)
-    is_v2  = qp.get("post_process", False)
-    is_v3  = qp.get("post_process_v3", False)
-    face_label = "👥 Tous les visages" if face_index == -1 else "👤 Visage principal"
-
-    if is_v3:
-        tg(f"🔬 *Mode V3 — Préparation source 1024px...*\n🆔 `{job_id}`")
-        _preprocess_source_v3(source)
-    elif is_v2:
-        tg(f"✨ *Mode V2 — Préparation source...*\n🆔 `{job_id}`")
-        _preprocess_source_v2(source)
-
-    tg(
-        f"⚙️ *Traitement en cours...*\n\n"
-        f"🖼 Image  : {img_mb:.1f} MB\n"
-        f"🎥 Vidéo  : {vid_mb:.1f} MB\n"
-        f"🎚 Mode   : {qlabel}\n"
-        f"👥 Visage : {face_label}\n"
-        f"🖥️ RunPod T4 | threads={qp['threads']}\n\n"
-        f"📊 Notifications : 25% → 50% → 75% → fin"
-    )
-
-    face_index_args = (
-        ["--target-face-index", "all"] if face_index == -1
-        else ["--target-face-index", str(face_index)]
-    ) if face_index != 0 else []
-
-    cmd = [
-        "python", "/roop/run.py",
-        "--source",     source,
-        "--target",     target,
-        "--output",     output,
-        "--execution-provider", "cuda",
-        "--frame-processor", *procs,
-        "--output-video-quality", qp["out_q"],
-        "--temp-frame-quality",   qp["tmp_q"],
-        "--execution-threads",    qp["threads"],
-        "--headless",
-    ] + face_index_args
-
-    start_time    = time.time()
-    elapsed_total = 0.0
-    all_output    = []
-    last_pct      = [0]
-    cost_usd      = 0.0
-
-    # Thread de suivi progression
-    frame_re = re.compile(r"(\d+)%\|.*?(\d+)/(\d+)")
-    notified = set()
-
-    def _reader(proc):
-        for line in proc.stdout:
-            line = line.rstrip()
-            all_output.append(line)
-            print(f"[roop] {line}")
-            m = frame_re.search(line)
-            if m:
-                pct   = int(m.group(1))
-                last_pct[0] = pct
-                elapsed = time.time() - start_time
-                for threshold in [25, 50, 75]:
-                    if pct >= threshold and threshold not in notified:
-                        notified.add(threshold)
-                        cost_so_far = elapsed * GPU_COST_PER_SEC["T4"]
-                        _update_progress(drive, folder_id, pct, elapsed, f"{m.group(2)}/{m.group(3)}", quality)
-                        tg(f"📊 *Progression `{job_id}`*\n\n"
-                           f"{'▓' * (threshold//10)}{'░' * (10-threshold//10)} {threshold}%\n"
-                           f"⏱ {_fmt(int(elapsed))} | 💰 ~${cost_so_far:.4f}")
-
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1,
-    )
-    t = threading.Thread(target=_reader, args=(proc,), daemon=True)
-    t.start()
-    proc.wait()
-    t.join(timeout=5)
-    elapsed_total = time.time() - start_time
-    cost_usd      = elapsed_total * GPU_COST_PER_SEC["T4"]
-
-    final_output = output
-
-    # ── V3 post-traitement ────────────────────────────────────────────────────
-    if is_v3 and os.path.exists(output) and os.path.getsize(output) > 1000:
-        tg(f"🔬 *V3 — Post-traitement frame-by-frame...*\n🆔 `{job_id}`\n_Color transfer LAB + masque feathered..._")
-        v3_out = str(tmpdir / "output_v3.mp4")
-        if _postprocess_v3(target, output, v3_out):
-            final_output = v3_out
-        else:
-            print("[V3] post-process échoué, on garde output original")
-
-    # ── V2 post-traitement ────────────────────────────────────────────────────
-    elif is_v2 and os.path.exists(output) and os.path.getsize(output) > 1000:
-        tg(f"✨ *V2 — Post-traitement FFmpeg...*\n🆔 `{job_id}`")
-        v2_out = str(tmpdir / "output_v2.mp4")
-        if _postprocess_v2(output, v2_out):
-            final_output = v2_out
-
-    if os.path.exists(final_output) and os.path.getsize(final_output) > 1000:
-        size_mb    = os.path.getsize(final_output) / (1024 * 1024)
-        fid        = _upload(drive, final_output, "output.mp4", folder_id)
-        drive_link = _share(drive, fid)
-        procs_done = " + ".join(qp.get("processors", ["face_swapper"]))
-        cost_min   = elapsed_total / 60 * GPU_COST_PER_MIN["T4"]
+    try:
+        vid_mb = os.path.getsize(target) / (1024 * 1024)
+        img_mb = os.path.getsize(source) / (1024 * 1024)
+        qp     = QUALITY_PARAMS.get(quality, QUALITY_PARAMS["rp_v1"])
+        procs  = qp.get("processors", ["face_swapper"])
+        qlabel = qp.get("label", quality)
+        is_v2  = qp.get("post_process", False)
+        is_v3  = qp.get("post_process_v3", False)
+        face_label = "👥 Tous les visages" if face_index == -1 else "👤 Visage principal"
 
         if is_v3:
-            extra = "\n🔬 _V3 : color transfer LAB + masque feathered + CRF14_"
+            tg(f"🔬 *Mode V3 — Préparation source 1024px...*\n🆔 `{job_id}`")
+            _preprocess_source_v3(source)
         elif is_v2:
-            extra = "\n✨ _Post-traitement V2 appliqué_"
-        else:
-            extra = ""
+            tg(f"✨ *Mode V2 — Préparation source...*\n🆔 `{job_id}`")
+            _preprocess_source_v2(source)
 
-        caption = (
-            f"✅ *Face Swap terminé !*\n\n"
-            f"🆔 Job     : `{job_id}`\n"
-            f"📦 Taille  : {size_mb:.1f} MB\n"
-            f"⏱ Durée   : {_fmt(elapsed_total)}\n"
-            f"🎚 Mode    : {qlabel}\n"
-            f"🔧 Proc.   : `{procs_done}`\n"
-            f"🖥️ GPU     : RunPod T4\n"
-            f"{extra}\n"
-            f"💰 *Prix job : ~${cost_usd:.4f}* (${cost_min:.4f}/min)\n"
-            f"🔗 [Voir sur Drive]({drive_link})"
-        )
-        _tg_video(BOT_TOKEN, chat_id, final_output, caption)
-        _tg_delete_prompt(BOT_TOKEN, chat_id, fid)
-
-        try:
-            _update_job_json(drive, folder_id, {
-                "status": "done", "progress_pct": 100,
-                "elapsed_sec": elapsed_total, "gpu_type": "RunPod_T4",
-                "quality": quality,
-            })
-            _move_folder_to_done(drive, folder_id)
-            _delete_input_files(drive, folder_id, image_ext)
-        except Exception as e:
-            print(f"[RunPod] erreur mark done: {e}")
-        print(f"[RunPod] ✅ Job {job_id} OK | {_fmt(elapsed_total)} | ${cost_usd:.4f}")
-    else:
-        err_lines = [l for l in all_output if any(
-            kw in l.lower() for kw in ["error", "exception", "traceback", "failed", "cuda", "no face"]
-        )]
-        err = "\n".join(err_lines[-10:]) if err_lines else "\n".join(all_output[-15:])
-        err = err[-500:]
         tg(
-            f"❌ *Job `{job_id}` échoué* ({_fmt(elapsed_total)})\n\n"
-            f"*Erreur :*\n```\n{err}\n```\n\n"
-            f"💡 Relance avec `/retry {job_id}`"
+            f"⚙️ *Traitement en cours...*\n\n"
+            f"🖼 Image  : {img_mb:.1f} MB\n"
+            f"🎥 Vidéo  : {vid_mb:.1f} MB\n"
+            f"🎚 Mode   : {qlabel}\n"
+            f"👥 Visage : {face_label}\n"
+            f"🖥️ RunPod T4 | threads={qp['threads']}\n\n"
+            f"📊 Notifications : 25% → 50% → 75% → fin"
         )
+
+        face_index_args = (
+            ["--target-face-index", "all"] if face_index == -1
+            else ["--target-face-index", str(face_index)]
+        ) if face_index != 0 else []
+
+        cmd = [
+            "python", "/roop/run.py",
+            "--source",     source,
+            "--target",     target,
+            "--output",     output,
+            "--execution-provider", "cuda",
+            "--frame-processor", *procs,
+            "--output-video-quality", qp["out_q"],
+            "--temp-frame-quality",   qp["tmp_q"],
+            "--execution-threads",    qp["threads"],
+            "--headless",
+        ] + face_index_args
+
+        start_time    = time.time()
+        elapsed_total = 0.0
+        all_output    = []
+        last_pct      = [0]
+        cost_usd      = 0.0
+
+        # Thread de suivi progression
+        frame_re = re.compile(r"(\d+)%\|.*?(\d+)/(\d+)")
+        notified = set()
+
+        def _reader(proc):
+            for line in proc.stdout:
+                line = line.rstrip()
+                all_output.append(line)
+                print(f"[roop] {line}")
+                m = frame_re.search(line)
+                if m:
+                    pct   = int(m.group(1))
+                    last_pct[0] = pct
+                    elapsed = time.time() - start_time
+                    for threshold in [25, 50, 75]:
+                        if pct >= threshold and threshold not in notified:
+                            notified.add(threshold)
+                            cost_so_far = elapsed * GPU_COST_PER_SEC["T4"]
+                            _update_progress(drive, folder_id, pct, elapsed, f"{m.group(2)}/{m.group(3)}", quality)
+                            tg(f"📊 *Progression `{job_id}`*\n\n"
+                               f"{'▓' * (threshold//10)}{'░' * (10-threshold//10)} {threshold}%\n"
+                               f"⏱ {_fmt(int(elapsed))} | 💰 ~${cost_so_far:.4f}")
+
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1,
+        )
+        t = threading.Thread(target=_reader, args=(proc,), daemon=True)
+        t.start()
         try:
+            proc.wait(timeout=7200)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            t.join(timeout=5)
+            elapsed_total = time.time() - start_time
+            tg(f"⏰ *Job `{job_id}` timeout (2h)* — roop bloqué ou trop lent")
             _update_job_json(drive, folder_id, {
-                "status": "error", "progress_pct": last_pct[0],
-                "elapsed_sec": elapsed_total, "gpu_type": "RunPod_T4",
-                "error": err[-300:],
+                "status": "error", "elapsed_sec": elapsed_total,
+                "gpu_type": "RunPod_T4", "error": "timeout 2h",
             })
             _move_folder_to_done(drive, folder_id)
-            _delete_input_files(drive, folder_id, image_ext)
-        except Exception as e:
-            print(f"[RunPod] erreur mark error: {e}")
-        print(f"[RunPod] Job {job_id} échoué: {err[:200]}")
+            return
+        t.join(timeout=5)
+        elapsed_total = time.time() - start_time
+        cost_usd      = elapsed_total * GPU_COST_PER_SEC["T4"]
+
+        final_output = output
+
+        # ── V3 post-traitement ────────────────────────────────────────────────
+        if is_v3 and os.path.exists(output) and os.path.getsize(output) > 1000:
+            tg(f"🔬 *V3 — Post-traitement frame-by-frame...*\n🆔 `{job_id}`\n_Color transfer LAB + masque feathered..._")
+            v3_out = str(tmpdir / "output_v3.mp4")
+            if _postprocess_v3(target, output, v3_out):
+                final_output = v3_out
+            else:
+                print("[V3] post-process échoué, on garde output original")
+
+        # ── V2 post-traitement ────────────────────────────────────────────────
+        elif is_v2 and os.path.exists(output) and os.path.getsize(output) > 1000:
+            tg(f"✨ *V2 — Post-traitement FFmpeg...*\n🆔 `{job_id}`")
+            v2_out = str(tmpdir / "output_v2.mp4")
+            if _postprocess_v2(output, v2_out):
+                final_output = v2_out
+
+        if proc.returncode == 0 and os.path.exists(final_output) and os.path.getsize(final_output) > 1000:
+            size_mb    = os.path.getsize(final_output) / (1024 * 1024)
+            fid        = _upload(drive, final_output, "output.mp4", folder_id)
+            drive_link = _share(drive, fid)
+            procs_done = " + ".join(qp.get("processors", ["face_swapper"]))
+            cost_min   = elapsed_total / 60 * GPU_COST_PER_MIN["T4"]
+
+            if is_v3:
+                extra = "\n🔬 _V3 : color transfer LAB + masque feathered + CRF14_"
+            elif is_v2:
+                extra = "\n✨ _Post-traitement V2 appliqué_"
+            else:
+                extra = ""
+
+            caption = (
+                f"✅ *Face Swap terminé !*\n\n"
+                f"🆔 Job     : `{job_id}`\n"
+                f"📦 Taille  : {size_mb:.1f} MB\n"
+                f"⏱ Durée   : {_fmt(elapsed_total)}\n"
+                f"🎚 Mode    : {qlabel}\n"
+                f"🔧 Proc.   : `{procs_done}`\n"
+                f"🖥️ GPU     : RunPod T4\n"
+                f"{extra}\n"
+                f"💰 *Prix job : ~${cost_usd:.4f}* (${cost_min:.4f}/min)\n"
+                f"🔗 [Voir sur Drive]({drive_link})"
+            )
+            _tg_video(BOT_TOKEN, chat_id, final_output, caption)
+            _tg_delete_prompt(BOT_TOKEN, chat_id, fid)
+
+            try:
+                _update_job_json(drive, folder_id, {
+                    "status": "done", "progress_pct": 100,
+                    "elapsed_sec": elapsed_total, "gpu_type": "RunPod_T4",
+                    "quality": quality,
+                })
+                _move_folder_to_done(drive, folder_id)
+                _delete_input_files(drive, folder_id, image_ext)
+            except Exception as e:
+                print(f"[RunPod] erreur mark done: {e}")
+            print(f"[RunPod] ✅ Job {job_id} OK | {_fmt(elapsed_total)} | ${cost_usd:.4f}")
+        else:
+            err_lines = [l for l in all_output if any(
+                kw in l.lower() for kw in ["error", "exception", "traceback", "failed", "cuda", "no face"]
+            )]
+            err = "\n".join(err_lines[-10:]) if err_lines else "\n".join(all_output[-15:])
+            err = err[-500:]
+            tg(
+                f"❌ *Job `{job_id}` échoué* ({_fmt(elapsed_total)})\n\n"
+                f"*Erreur :*\n```\n{err}\n```\n\n"
+                f"💡 Relance avec `/retry {job_id}`"
+            )
+            try:
+                _update_job_json(drive, folder_id, {
+                    "status": "error", "progress_pct": last_pct[0],
+                    "elapsed_sec": elapsed_total, "gpu_type": "RunPod_T4",
+                    "error": err[-300:],
+                })
+                _move_folder_to_done(drive, folder_id)
+                _delete_input_files(drive, folder_id, image_ext)
+            except Exception as e:
+                print(f"[RunPod] erreur mark error: {e}")
+            print(f"[RunPod] Job {job_id} échoué: {err[:200]}")
+
+    except Exception as exc:
+        tb = traceback.format_exc()
+        print(f"[RunPod] Exception inattendue job {job_id}: {exc}\n{tb}")
+        try:
+            tg(f"❌ *Job `{job_id}` — erreur inattendue*\n```\n{str(exc)[:300]}\n```")
+            _update_job_json(drive, folder_id, {"status": "error", "error": str(exc)[:300]})
+            _move_folder_to_done(drive, folder_id)
+        except Exception:
+            pass
+        raise
+
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        print(f"[RunPod] tmpdir {tmpdir} nettoyé")
 
 
 # ── RunPod entrypoint ─────────────────────────────────────────────────────────
 
 def handler(job):
     job_input = job["input"]
-    _run_faceswap(
-        job_id     = job_input["job_id"],
-        folder_id  = job_input["folder_id"],
-        chat_id    = job_input["chat_id"],
-        image_ext  = job_input.get("image_ext", "jpg"),
-        quality    = job_input.get("quality", "rp_v1"),
-        face_index = int(job_input.get("face_index", 0)),
-    )
-    return {"status": "done"}
+    try:
+        _run_faceswap(
+            job_id     = job_input["job_id"],
+            folder_id  = job_input["folder_id"],
+            chat_id    = job_input["chat_id"],
+            image_ext  = job_input.get("image_ext", "jpg"),
+            quality    = job_input.get("quality", "rp_v1"),
+            face_index = int(job_input.get("face_index", 0)),
+        )
+        return {"status": "done"}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
 
 
 runpod.serverless.start({"handler": handler})
